@@ -2,6 +2,7 @@ package org.sunbird.workflow.service.impl;
 
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -93,14 +94,14 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 		}
 	}
 
-	private void updateProfile(WfRequest wfRequest, String userToken) {
+	private Map<String, Object> updateProfile(WfRequest wfRequest, String userToken) {
 		try {
 			String deptNameUpdated = migrationUpdate(wfRequest);
 			Map<String, Object> readData = (Map<String, Object>) userProfileRead(wfRequest.getApplicationId());
 			if (null != readData && !Constants.OK.equals(readData.get(Constants.RESPONSE_CODE))) {
 				logger.error("user not found" + ((Map<String, Object>) readData.get(Constants.PARAMS)).get(Constants.ERROR_MESSAGE));
 				failedCase(wfRequest);
-				return;
+				return Collections.emptyMap();
 			}
 			Map<String, Object> existingUserResults = (Map<String, Object>) readData.get(Constants.RESULT);
 			Map<String, Object> existingUserResponse = (Map<String, Object>) existingUserResults.get(Constants.RESPONSE);
@@ -113,7 +114,7 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 				if (!assignFlag) {
 					logger.error("Failed to assign PUBLIC role to user after Migration");
 					failedCase(wfRequest);
-					return;
+					return Collections.emptyMap();
 				}
 				Map<String, Object> employmentDetails = (Map<String, Object>) profileDetails.get(Constants.EMPLOYMENT_DETAILS);
 				employmentDetails.put(Constants.DEPARTMENT_NAME, deptNameUpdated);
@@ -125,7 +126,7 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 			if (null == updateRequest) {
 				logger.error("user profile datatype error");
 				failedCase(wfRequest);
-				return;
+				return Collections.emptyMap();
 			}
 			//This field is updated via approval
 			/*if (validateJsonAgainstSchema(updateRequest)) {
@@ -138,18 +139,21 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 			if (null != updateUserApiResp && !Constants.OK.equals(updateUserApiResp.get(Constants.RESPONSE_CODE))) {
 				logger.error("user update failed" + ((Map<String, Object>) updateUserApiResp.get(Constants.PARAMS)).get(Constants.ERROR_MESSAGE));
 				failedCase(wfRequest);
-			} else {
-				String cacheKey = Constants.USER_BASIC_PROFILE_REDIS_KEY_PREFIX + existingUserResponse.get(Constants.USER_ID);
-				logger.info("User profile updated. Invalidating basicProfile cache for userId: {}", existingUserResponse.get(Constants.USER_ID));
-				redisCacheMgr.deleteCache(cacheKey);
-				raiseVerifiedProfileKarmaEventIfEligible(
-						(String) existingUserResponse.get(Constants.USER_ID),
-						previousProfileStatus,
-						(String) updateRequest.get(Constants.PROFILE_STATUS),
-						wfRequest.getActorUserId());
+				return Collections.emptyMap();
 			}
+			String cacheKey = Constants.USER_BASIC_PROFILE_REDIS_KEY_PREFIX + existingUserResponse.get(Constants.USER_ID);
+			logger.info("User profile updated. Invalidating basicProfile cache for userId: {}", existingUserResponse.get(Constants.USER_ID));
+			redisCacheMgr.deleteCache(cacheKey);
+			raiseVerifiedProfileKarmaEventIfEligible(
+					(String) existingUserResponse.get(Constants.USER_ID),
+					previousProfileStatus,
+					(String) updateRequest.get(Constants.PROFILE_STATUS),
+					wfRequest.getActorUserId());
+			return updateRequest;
 		} catch (Exception e) {
 			logger.error("Exception occurred : ", e);
+			failedCase(wfRequest);
+			return Collections.emptyMap();
 		}
 	}
 
@@ -642,13 +646,20 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 			Map<String, Object> profileDetails = (Map<String, Object>) existingUserResponse.get(Constants.PROFILE_DETAILS);
 			String previousProfileStatus = profileDetails == null ? null
 					: (String) profileDetails.get(Constants.PROFILE_STATUS);
-			boolean isUpdateRequired = false;
-			for (WfRequest wfRequest : wfRequests) {
+
+			// Org Transfer requests run first so any Group/Designation merge, and the final batch
+			// save, build on the freshest (post-migration) profile copy rather than the
+			// pre-migration snapshot read above.
+			List<WfRequest> orderedRequests = new ArrayList<>(wfRequests);
+			orderedRequests.sort(Comparator.comparing(this::isOrgTransferRequest).reversed());
+
+			AtomicBoolean updateRequired = new AtomicBoolean(false);
+			for (WfRequest wfRequest : orderedRequests) {
 				if (isProfileUpdateApplicable(wfRequest)) {
-					isUpdateRequired |= processProfileUpdateRequest(wfRequest, userToken, profileDetails);
+					profileDetails = processProfileUpdateRequest(wfRequest, userToken, profileDetails, updateRequired);
 				}
 			}
-			if (isUpdateRequired) {
+			if (updateRequired.get()) {
 				updateUserProfileData(userId, profileDetails, wfRequests, previousProfileStatus);
 			}
 			serviceHistoryApprovalEventService.publishServiceHistoryApprovalEvent(wfRequests, existingUserResponse, profileDetails);
@@ -673,24 +684,44 @@ public class UserProfileWfServiceImpl implements UserProfileWfService {
 				|| (Constants.USER_PROFILE_FLAG_SERVICE.equals(wfRequest.getServiceName()) && Constants.PROCESSED_STATE.equals(wfStatusEntity.getCurrentStatus()));
 	}
 
-	private boolean processProfileUpdateRequest(WfRequest wfRequest, String userToken, Map<String, Object> profileDetails) {
-		boolean updateRequired = false;
+	private boolean isOrgTransferRequest(WfRequest wfRequest) {
+		List<HashMap<String, Object>> updatedFieldValues = wfRequest.getUpdateFieldValues();
+		if (CollectionUtils.isEmpty(updatedFieldValues)) {
+			return false;
+		}
+		Object toValueObj = updatedFieldValues.get(0).get(Constants.TO_VALUE);
+		if (!(toValueObj instanceof Map)) {
+			return false;
+		}
+		Object nameValue = ((Map<?, ?>) toValueObj).get(Constants.NAME);
+		return nameValue instanceof String nameValueStr && StringUtils.isNotEmpty(nameValueStr);
+	}
+
+	private Map<String, Object> processProfileUpdateRequest(WfRequest wfRequest, String userToken,
+			Map<String, Object> profileDetails, AtomicBoolean updateRequired) {
+		Map<String, Object> currentProfileDetails = profileDetails;
 		List<HashMap<String, Object>> updatedFieldValues = wfRequest.getUpdateFieldValues();
 		HashMap<String, Object> updatedFieldValueElement = updatedFieldValues.get(0);
 		HashMap<String, Object> toValueList = (HashMap<String, Object>) updatedFieldValueElement.get(Constants.TO_VALUE);
 		for (String key : toValueList.keySet()) {
 			if (Constants.NAME.equals(key) && StringUtils.isNotEmpty((String) toValueList.get(Constants.NAME))) {
-				updateProfile(wfRequest, userToken);
+				Map<String, Object> migratedProfileDetails = updateProfile(wfRequest, userToken);
+				if (MapUtils.isNotEmpty(migratedProfileDetails)) {
+					currentProfileDetails = migratedProfileDetails;
+					updateRequired.set(true);
+				}
 			} else {
-				Map<String, Object> updateRequest = updateRequestWithWF(wfRequest.getUserId(), wfRequest.getUpdateFieldValues(), profileDetails);
-				updateRequired = true;
+				Map<String, Object> updateRequest = updateRequestWithWF(wfRequest.getUserId(), wfRequest.getUpdateFieldValues(), currentProfileDetails);
+				updateRequired.set(true);
 				if (updateRequest == null) {
 					logger.error("User profile data type error for request: {}", wfRequest.getWfId());
 					failedCase(wfRequest, "User profile data type error.");
+				} else {
+					currentProfileDetails = updateRequest;
 				}
 			}
 		}
-		return updateRequired;
+		return currentProfileDetails;
 	}
 
 	private void updateUserProfileData(String userId, Map<String, Object> profileDetails, List<WfRequest> wfRequests, String previousProfileStatus) {
