@@ -16,6 +16,7 @@ import org.sunbird.workflow.postgres.repo.WfStatusRepo;
 
 import java.lang.reflect.Method;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -224,6 +225,118 @@ class UserProfileWfServiceImplTest {
         assertNull(result);
     }
 
+    private WfRequest buildProfileApprovedRequest(String fieldKey, Map<String, Object> toValue) {
+        WfRequest wfRequest = new WfRequest();
+        wfRequest.setApplicationId("appId");
+        wfRequest.setWfId("wfId");
+        wfRequest.setServiceName(Constants.PROFILE_SERVICE_NAME);
+        HashMap<String, Object> updateFieldValues = new HashMap<>();
+        updateFieldValues.put(Constants.FIELD_KEY, fieldKey);
+        updateFieldValues.put(Constants.TO_VALUE, new HashMap<>(toValue));
+        updateFieldValues.put(Constants.FROM_VALUE, new HashMap<>());
+        wfRequest.setUpdateFieldValues(List.of(updateFieldValues));
+
+        WfStatusEntity wfStatusEntity = new WfStatusEntity();
+        wfStatusEntity.setCurrentStatus(Constants.APPROVED_STATE);
+        when(wfStatusRepo.findByApplicationIdAndWfId("appId", "wfId")).thenReturn(wfStatusEntity);
+
+        when(configuration.getLmsServiceHost()).thenReturn("http://lms-host/");
+        when(configuration.getUserProfileReadEndPoint()).thenReturn("/user/read/" + Constants.USER_ID_VALUE);
+        when(mapper.convertValue(any(), eq(Map.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        return wfRequest;
+    }
+
+    @Test
+    void updateProfile_shouldFailWhenUserNotFound() {
+        WfRequest wfRequest = buildProfileApprovedRequest(Constants.PROFESSIONAL_DETAILS,
+                Map.of(Constants.DESIGNATION, "Senior Accountant"));
+
+        Map<String, Object> params = new HashMap<>();
+        params.put(Constants.ERROR_MESSAGE, "user not found upstream");
+        Map<String, Object> readData = new HashMap<>();
+        readData.put(Constants.RESPONSE_CODE, Constants.FAILED);
+        readData.put(Constants.PARAMS, params);
+        when(requestServiceImpl.fetchResultUsingGet(any(StringBuilder.class))).thenReturn(readData);
+
+        userProfileWfServiceImpl.updateUserProfile(wfRequest);
+
+        verify(requestServiceImpl, never()).fetchResultUsingPatch(anyString(), any(), any());
+    }
+
+    @Test
+    void updateProfile_shouldFailOnProfileDataTypeError() {
+        // FIELD_KEY not present in the existing profile, and not a recognised special key ->
+        // updateRequestWithWF returns null, which updateProfile should treat as a failure.
+        WfRequest wfRequest = buildProfileApprovedRequest("unrecognisedField", Map.of("x", "y"));
+
+        Map<String, Object> profileDetails = new HashMap<>();
+        Map<String, Object> rootOrg = new HashMap<>(Map.of(Constants.ROOT_ORG_ID, "rootOrgId"));
+        Map<String, Object> userResponse = new HashMap<>();
+        userResponse.put(Constants.PROFILE_DETAILS, profileDetails);
+        userResponse.put(Constants.ROOT_ORG_CONSTANT, rootOrg);
+        Map<String, Object> readData = new HashMap<>();
+        readData.put(Constants.RESPONSE_CODE, Constants.OK);
+        readData.put(Constants.RESULT, new HashMap<>(Map.of(Constants.RESPONSE, userResponse)));
+        when(requestServiceImpl.fetchResultUsingGet(any(StringBuilder.class))).thenReturn(readData);
+
+        userProfileWfServiceImpl.updateUserProfile(wfRequest);
+
+        verify(requestServiceImpl, never()).fetchResultUsingPatch(anyString(), any(), any());
+    }
+
+    @Test
+    void updateProfile_shouldFailWhenUpdateApiFails() {
+        WfRequest wfRequest = buildProfileApprovedRequest(Constants.PROFESSIONAL_DETAILS,
+                Map.of(Constants.DESIGNATION, "Senior Accountant"));
+
+        Map<String, Object> profileDetails = new HashMap<>();
+        Map<String, Object> rootOrg = new HashMap<>(Map.of(Constants.ROOT_ORG_ID, "rootOrgId"));
+        Map<String, Object> userResponse = new HashMap<>();
+        userResponse.put(Constants.PROFILE_DETAILS, profileDetails);
+        userResponse.put(Constants.ROOT_ORG_CONSTANT, rootOrg);
+        Map<String, Object> readData = new HashMap<>();
+        readData.put(Constants.RESPONSE_CODE, Constants.OK);
+        readData.put(Constants.RESULT, new HashMap<>(Map.of(Constants.RESPONSE, userResponse)));
+        when(requestServiceImpl.fetchResultUsingGet(any(StringBuilder.class))).thenReturn(readData);
+
+        Map<String, Object> patchParams = new HashMap<>();
+        patchParams.put(Constants.ERROR_MESSAGE, "update rejected upstream");
+        Map<String, Object> patchResponse = new HashMap<>();
+        patchResponse.put(Constants.RESPONSE_CODE, Constants.FAILED);
+        patchResponse.put(Constants.PARAMS, patchParams);
+        when(requestServiceImpl.fetchResultUsingPatch(anyString(), any(), any())).thenReturn(patchResponse);
+
+        userProfileWfServiceImpl.updateUserProfile(wfRequest);
+
+        verify(redisCacheMgr, never()).deleteCache(anyString());
+    }
+
+    @Test
+    void isOrgTransferRequest_shouldReturnFalseWhenUpdateFieldValuesEmpty() throws Exception {
+        WfRequest wfRequest = new WfRequest();
+        wfRequest.setUpdateFieldValues(Collections.emptyList());
+
+        Method method = UserProfileWfServiceImpl.class.getDeclaredMethod("isOrgTransferRequest", WfRequest.class);
+        method.setAccessible(true);
+        boolean result = (boolean) method.invoke(userProfileWfServiceImpl, wfRequest);
+
+        assertFalse(result);
+    }
+
+    @Test
+    void isOrgTransferRequest_shouldReturnFalseWhenToValueIsNotAMap() throws Exception {
+        WfRequest wfRequest = new WfRequest();
+        HashMap<String, Object> updateFieldValue = new HashMap<>();
+        updateFieldValue.put(Constants.TO_VALUE, "not-a-map");
+        wfRequest.setUpdateFieldValues(List.of(updateFieldValue));
+
+        Method method = UserProfileWfServiceImpl.class.getDeclaredMethod("isOrgTransferRequest", WfRequest.class);
+        method.setAccessible(true);
+        boolean result = (boolean) method.invoke(userProfileWfServiceImpl, wfRequest);
+
+        assertFalse(result);
+    }
+
     @Test
     void mergeLeaf_shouldMergeArrayListLeafKey() {
         Map<String, Object> left = new HashMap<>();
@@ -428,6 +541,119 @@ class UserProfileWfServiceImplTest {
         doReturn(new HashMap<>()).when(userProfileWfServiceImpl).updateRequestWithWF(any(), any(), any());
 
         assertDoesNotThrow(()-> userProfileWfServiceImpl.updateUserProfileV2(List.of(wfRequest), "userId", null));
+    }
+
+    @Test
+    void updateUserProfileV2_orgTransferWithDesignation_departmentNameNotLostInFinalPatch() {
+        // Org Transfer item: "name" key drives the updateProfile()/migration branch
+        WfRequest orgTransferRequest = new WfRequest();
+        orgTransferRequest.setApplicationId("userId");
+        orgTransferRequest.setWfId("wfOrg");
+        orgTransferRequest.setUserId("userId");
+        orgTransferRequest.setServiceName(Constants.PROFILE_SERVICE_NAME);
+        orgTransferRequest.setActorUserId("actor1");
+        HashMap<String, Object> orgFieldValue = new HashMap<>();
+        orgFieldValue.put(Constants.FIELD_KEY, Constants.PROFESSIONAL_DETAILS);
+        orgFieldValue.put(Constants.FROM_VALUE, new HashMap<>());
+        HashMap<String, Object> orgToValue = new HashMap<>();
+        orgToValue.put(Constants.NAME, "NewOrgName");
+        orgFieldValue.put(Constants.TO_VALUE, orgToValue);
+        orgTransferRequest.setUpdateFieldValues(List.of(orgFieldValue));
+
+        // Designation item: merges onto the shared batch profile map
+        WfRequest designationRequest = new WfRequest();
+        designationRequest.setApplicationId("userId");
+        designationRequest.setWfId("wfDesig");
+        designationRequest.setUserId("userId");
+        designationRequest.setServiceName(Constants.PROFILE_SERVICE_NAME);
+        designationRequest.setActorUserId("actor1");
+        HashMap<String, Object> desigFieldValue = new HashMap<>();
+        desigFieldValue.put(Constants.FIELD_KEY, Constants.PROFESSIONAL_DETAILS);
+        desigFieldValue.put(Constants.FROM_VALUE, new HashMap<>());
+        HashMap<String, Object> desigToValue = new HashMap<>();
+        desigToValue.put(Constants.DESIGNATION, "Senior Accountant");
+        desigFieldValue.put(Constants.TO_VALUE, desigToValue);
+        designationRequest.setUpdateFieldValues(List.of(desigFieldValue));
+
+        List<WfRequest> wfRequests = List.of(orgTransferRequest, designationRequest);
+
+        WfStatusEntity orgWfStatus = new WfStatusEntity();
+        orgWfStatus.setCurrentStatus(Constants.APPROVED_STATE);
+        WfStatusEntity desigWfStatus = new WfStatusEntity();
+        desigWfStatus.setCurrentStatus(Constants.APPROVED_STATE);
+        when(wfStatusRepo.findByApplicationIdAndWfId("userId", "wfOrg")).thenReturn(orgWfStatus);
+        when(wfStatusRepo.findByApplicationIdAndWfId("userId", "wfDesig")).thenReturn(desigWfStatus);
+
+        // First (shared, pre-migration) profile read used by the whole batch
+        Map<String, Object> sharedEmploymentDetails = new HashMap<>();
+        sharedEmploymentDetails.put(Constants.DEPARTMENT_NAME, "OldDept");
+        List<Map<String, Object>> sharedProfessionalDetails = new ArrayList<>();
+        Map<String, Object> sharedProfDetail = new HashMap<>();
+        sharedProfDetail.put(Constants.OSID, "");
+        sharedProfDetail.put(Constants.GROUP, "OldGroup");
+        sharedProfessionalDetails.add(sharedProfDetail);
+        Map<String, Object> sharedProfileDetails = new HashMap<>();
+        sharedProfileDetails.put(Constants.EMPLOYMENT_DETAILS, sharedEmploymentDetails);
+        sharedProfileDetails.put(Constants.PROFESSIONAL_DETAILS, sharedProfessionalDetails);
+        Map<String, Object> sharedUserResponse = new HashMap<>();
+        sharedUserResponse.put(Constants.PROFILE_DETAILS, sharedProfileDetails);
+        sharedUserResponse.put(Constants.USER_ID, "userId");
+        sharedUserResponse.put(Constants.ROOT_ORG_CONSTANT, new HashMap<>(Map.of(Constants.ROOT_ORG_ID, "rootOrgOld")));
+        Map<String, Object> sharedReadData = new HashMap<>();
+        sharedReadData.put(Constants.RESPONSE_CODE, Constants.OK);
+        sharedReadData.put(Constants.RESULT, new HashMap<>(Map.of(Constants.RESPONSE, sharedUserResponse)));
+
+        // Second (fresh, post-migration) profile read used only inside updateProfile()'s own flow
+        Map<String, Object> freshEmploymentDetails = new HashMap<>();
+        freshEmploymentDetails.put(Constants.DEPARTMENT_NAME, "OldDept");
+        Map<String, Object> freshProfileDetails = new HashMap<>();
+        freshProfileDetails.put(Constants.EMPLOYMENT_DETAILS, freshEmploymentDetails);
+        Map<String, Object> freshUserResponse = new HashMap<>();
+        freshUserResponse.put(Constants.PROFILE_DETAILS, freshProfileDetails);
+        freshUserResponse.put(Constants.USER_ID, "userId");
+        freshUserResponse.put(Constants.ROOT_ORG_CONSTANT, new HashMap<>(Map.of(Constants.ROOT_ORG_ID, "rootOrgNew")));
+        Map<String, Object> freshReadData = new HashMap<>();
+        freshReadData.put(Constants.RESPONSE_CODE, Constants.OK);
+        freshReadData.put(Constants.RESULT, new HashMap<>(Map.of(Constants.RESPONSE, freshUserResponse)));
+
+        when(configuration.getLmsServiceHost()).thenReturn("http://lms-host/");
+        when(configuration.getUserProfileReadEndPoint()).thenReturn("/user/read/" + Constants.USER_ID_VALUE);
+        when(configuration.getUserProfileMigrateEndPoint()).thenReturn("/migrate");
+        when(configuration.getLmsAssignRoleEndPoint()).thenReturn("/assignRole");
+        when(configuration.getUserProfileUpdateEndPoint()).thenReturn("/update");
+        when(configuration.getLmsOrgSearchEndPoint()).thenReturn("/orgSearch");
+
+        when(requestServiceImpl.fetchResultUsingGet(any(StringBuilder.class)))
+                .thenReturn(sharedReadData, freshReadData);
+        when(mapper.convertValue(any(), eq(Map.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(mapper.convertValue(any(), eq(ArrayList.class))).thenAnswer(invocation -> new ArrayList<>((List<?>) invocation.getArgument(0)));
+
+        Map<String, Object> okResponse = new HashMap<>();
+        okResponse.put(Constants.RESPONSE_CODE, Constants.OK);
+
+        when(requestServiceImpl.fetchResultUsingPatch(anyString(), any(), any())).thenReturn(okResponse);
+        when(requestServiceImpl.fetchResultUsingPost(any(StringBuilder.class), any(), eq(Map.class), any(HashMap.class)))
+                .thenReturn(okResponse);
+
+        userProfileWfServiceImpl.updateUserProfileV2(wfRequests, "userId", "token123");
+
+        ArgumentCaptor<Map> patchBodyCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(requestServiceImpl, atLeastOnce()).fetchResultUsingPatch(anyString(), patchBodyCaptor.capture(), any());
+
+        Map<String, Object> lastProfileUpdateBody = null;
+        for (Map body : patchBodyCaptor.getAllValues()) {
+            Object requestObj = body.get(Constants.REQUEST);
+            if (requestObj instanceof Map && ((Map<?, ?>) requestObj).containsKey(Constants.PROFILE_DETAILS)) {
+                lastProfileUpdateBody = (Map<String, Object>) requestObj;
+            }
+        }
+
+        assertNotNull(lastProfileUpdateBody, "Expected at least one profile-update PATCH call carrying profileDetails");
+        Map<String, Object> finalProfileDetails = (Map<String, Object>) lastProfileUpdateBody.get(Constants.PROFILE_DETAILS);
+        Map<String, Object> finalEmploymentDetails = (Map<String, Object>) finalProfileDetails.get(Constants.EMPLOYMENT_DETAILS);
+
+        assertEquals("NewOrgName", finalEmploymentDetails.get(Constants.DEPARTMENT_NAME),
+                "The final (batch-level) profile-update PATCH must carry the migrated department name, not the stale pre-migration one");
     }
 
     @Test
@@ -1397,14 +1623,15 @@ class UserProfileWfServiceImplTest {
         wfRequest.setUpdateFieldValues(Collections.singletonList(updateField));
 
         Map<String, Object> profileDetails = new HashMap<>();
+        AtomicBoolean updateRequired = new AtomicBoolean(false);
 
         Method method = UserProfileWfServiceImpl.class.getDeclaredMethod(
-                "processProfileUpdateRequest", WfRequest.class, String.class, Map.class);
+                "processProfileUpdateRequest", WfRequest.class, String.class, Map.class, AtomicBoolean.class);
         method.setAccessible(true);
-        boolean result = (boolean) method.invoke(userProfileWfServiceImpl, wfRequest, null, profileDetails);
+        method.invoke(userProfileWfServiceImpl, wfRequest, null, profileDetails, updateRequired);
 
         // Blank NAME value -> falls to the else branch (updateRequestWithWF), not updateProfile
-        assertTrue(result);
+        assertTrue(updateRequired.get());
     }
 
     @Test
